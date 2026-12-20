@@ -3,7 +3,14 @@ import Foundation
 /// Configuration for Irodori TTS — a flow-matching Japanese TTS (Echo-TTS family)
 /// over continuous Semantic-DACVAE latents (48 kHz).
 /// Mirrors `mlx_audio/tts/models/irodori_tts/config.py`.
-public struct IrodoriDiTConfig: Codable {
+public struct IrodoriDiTConfig: Codable, Sendable {
+    // v5 adds scoped tags and a separate encoder for preceding audio.
+    public var textSpecialTokens: [String] = []
+    public var prefixPatchSize: Int = 4
+    public var prefixMlpRatio: Float = 2.6
+    public var prefixLayers: Int = 8
+    public var prefixHeads: Int = 12
+    public var prefixDim: Int? = nil
     // Flow parameterization: "rf_velocity" (standard RF, 40-step default) or
     // "meanflow" (MeanFlow distillation target, 4-step default). MeanFlow
     // checkpoints add a delta_cond_module conditioned on the interval length (t - r).
@@ -100,6 +107,12 @@ public struct IrodoriDiTConfig: Codable {
     public var speakerMlpRatioResolved: Float { speakerMlpRatio ?? mlpRatio }
 
     enum CodingKeys: String, CodingKey {
+        case textSpecialTokens = "text_special_tokens"
+        case prefixPatchSize = "prefix_patch_size"
+        case prefixMlpRatio = "prefix_mlp_ratio"
+        case prefixLayers = "prefix_layers"
+        case prefixHeads = "prefix_heads"
+        case prefixDim = "prefix_dim"
         case flowParameterization = "flow_parameterization"
         case latentDim = "latent_dim"
         case latentPatchSize = "latent_patch_size"
@@ -152,6 +165,12 @@ public struct IrodoriDiTConfig: Codable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        textSpecialTokens = try c.decodeIfPresent([String].self, forKey: .textSpecialTokens) ?? []
+        prefixPatchSize = try c.decodeIfPresent(Int.self, forKey: .prefixPatchSize) ?? 4
+        prefixMlpRatio = try c.decodeIfPresent(Float.self, forKey: .prefixMlpRatio) ?? 2.6
+        prefixLayers = try c.decodeIfPresent(Int.self, forKey: .prefixLayers) ?? 8
+        prefixHeads = try c.decodeIfPresent(Int.self, forKey: .prefixHeads) ?? 12
+        prefixDim = try c.decodeIfPresent(Int.self, forKey: .prefixDim)
         flowParameterization = try c.decodeIfPresent(String.self, forKey: .flowParameterization) ?? "rf_velocity"
         latentDim = try c.decodeIfPresent(Int.self, forKey: .latentDim) ?? 32
         latentPatchSize = try c.decodeIfPresent(Int.self, forKey: .latentPatchSize) ?? 1
@@ -176,7 +195,7 @@ public struct IrodoriDiTConfig: Codable {
         speakerDim = try c.decodeIfPresent(Int.self, forKey: .speakerDim) ?? 768
         speakerLayers = try c.decodeIfPresent(Int.self, forKey: .speakerLayers) ?? 8
         speakerHeads = try c.decodeIfPresent(Int.self, forKey: .speakerHeads) ?? 12
-        speakerPatchSize = try c.decodeIfPresent(Int.self, forKey: .speakerPatchSize) ?? 1
+        speakerPatchSize = try c.decodeIfPresent(Int.self, forKey: .speakerPatchSize) ?? (prefixDim == nil ? 1 : 4)
         timestepEmbedDim = try c.decodeIfPresent(Int.self, forKey: .timestepEmbedDim) ?? 512
         adalnRank = try c.decodeIfPresent(Int.self, forKey: .adalnRank) ?? 192
         normEps = try c.decodeIfPresent(Float.self, forKey: .normEps) ?? 1e-5
@@ -203,13 +222,27 @@ public struct IrodoriDiTConfig: Codable {
     }
 }
 
-public struct IrodoriSamplerConfig: Codable {
+public struct IrodoriSamplerConfig: Codable, Sendable {
+    // Audio preprocessing and trimming options for v5.
+    public var refNormalizeDB: Float? = -16
+    public var refEnsureMax: Bool = true
+    public var trimTail: Bool = true
+    public var tailWindowSize: Int = 20
+    public var tailStdThreshold: Float = 0.05
+    public var tailMeanThreshold: Float = 0.1
+
+    // Guidance intervals and scales for each caption and for tags.
+    public var cfgMinTTag: Float = 0.7
+    public var cfgMinTStyle: Float = 0.7
+    public var cfgMinTVoice: Float = 0.7
+    public var cfgScaleTag: Float = 5
+    public var cfgScaleStyle: Float = 5
+    public var cfgScaleVoice: Float = 3
     public var numSteps: Int = 40
     public var cfgScaleText: Float = 3.0
     public var cfgScaleSpeaker: Float = 5.0
     public var cfgScaleCaption: Float = 3.0
     /// "independent" (Python default, ~3x memory) or "alternating" (mobile-friendly).
-    /// On-device default is overridden to "alternating" by IrodoriTTSModel.
     public var cfgGuidanceMode: String = "independent"
     public var cfgMinT: Float = 0.5
     public var cfgMaxT: Float = 1.0
@@ -220,7 +253,7 @@ public struct IrodoriSamplerConfig: Codable {
     public var speakerKvScale: Float? = nil
     public var speakerKvMinT: Float? = 0.9
     public var speakerKvMaxLayers: Int? = nil
-    /// Python default 750 needs ~24 GB; on-device default is overridden to 300 (~2 GB, ~12 s).
+    /// Fallback for older checkpoints without duration prediction.
     public var sequenceLength: Int = 750
     // Sway Sampling (v3)
     public var tScheduleMode: String = "linear"
@@ -233,6 +266,18 @@ public struct IrodoriSamplerConfig: Codable {
     public init() {}
 
     enum CodingKeys: String, CodingKey {
+        case refNormalizeDB = "ref_normalize_db"
+        case refEnsureMax = "ref_ensure_max"
+        case trimTail = "trim_tail"
+        case tailWindowSize = "tail_window_size"
+        case tailStdThreshold = "tail_std_threshold"
+        case tailMeanThreshold = "tail_mean_threshold"
+        case cfgMinTTag = "cfg_min_t_tag"
+        case cfgMinTStyle = "cfg_min_t_style"
+        case cfgMinTVoice = "cfg_min_t_voice"
+        case cfgScaleTag = "cfg_scale_tag"
+        case cfgScaleStyle = "cfg_scale_style"
+        case cfgScaleVoice = "cfg_scale_voice"
         case numSteps = "num_steps"
         case cfgScaleText = "cfg_scale_text"
         case cfgScaleSpeaker = "cfg_scale_speaker"
@@ -257,6 +302,20 @@ public struct IrodoriSamplerConfig: Codable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.refNormalizeDB) {
+            refNormalizeDB = try c.decodeIfPresent(Float.self, forKey: .refNormalizeDB)
+        }
+        refEnsureMax = try c.decodeIfPresent(Bool.self, forKey: .refEnsureMax) ?? true
+        trimTail = try c.decodeIfPresent(Bool.self, forKey: .trimTail) ?? true
+        tailWindowSize = try c.decodeIfPresent(Int.self, forKey: .tailWindowSize) ?? 20
+        tailStdThreshold = try c.decodeIfPresent(Float.self, forKey: .tailStdThreshold) ?? 0.05
+        tailMeanThreshold = try c.decodeIfPresent(Float.self, forKey: .tailMeanThreshold) ?? 0.1
+        cfgMinTTag = try c.decodeIfPresent(Float.self, forKey: .cfgMinTTag) ?? 0.7
+        cfgMinTStyle = try c.decodeIfPresent(Float.self, forKey: .cfgMinTStyle) ?? 0.7
+        cfgMinTVoice = try c.decodeIfPresent(Float.self, forKey: .cfgMinTVoice) ?? 0.7
+        cfgScaleTag = try c.decodeIfPresent(Float.self, forKey: .cfgScaleTag) ?? 5
+        cfgScaleStyle = try c.decodeIfPresent(Float.self, forKey: .cfgScaleStyle) ?? 5
+        cfgScaleVoice = try c.decodeIfPresent(Float.self, forKey: .cfgScaleVoice) ?? 3
         numSteps = try c.decodeIfPresent(Int.self, forKey: .numSteps) ?? 40
         cfgScaleText = try c.decodeIfPresent(Float.self, forKey: .cfgScaleText) ?? 3.0
         cfgScaleSpeaker = try c.decodeIfPresent(Float.self, forKey: .cfgScaleSpeaker) ?? 5.0
@@ -280,7 +339,13 @@ public struct IrodoriSamplerConfig: Codable {
     }
 }
 
-public struct IrodoriTTSConfig: Codable {
+public struct IrodoriTTSConfig: Codable, Sendable {
+    public var minFrames: Int = 25
+    public var maxPrefixFrames: Int = 1500
+    public var maxClipFrames: Int = 1500
+    public var maxStyleLength: Int = 256
+    public var maxVoiceLength: Int = 256
+    public var modelVersion: Int? = nil
     public var modelType: String = "irodori_tts"
     public var sampleRate: Int = 48_000
     public var maxTextLength: Int = 256
@@ -300,6 +365,12 @@ public struct IrodoriTTSConfig: Codable {
     public init() {}
 
     enum CodingKeys: String, CodingKey {
+        case minFrames = "min_frames"
+        case maxPrefixFrames = "max_prefix_frames"
+        case maxClipFrames = "max_clip_frames"
+        case maxStyleLength = "max_style_length"
+        case maxVoiceLength = "max_voice_length"
+        case modelVersion = "model_version"
         case modelType = "model_type"
         case sampleRate = "sample_rate"
         case maxTextLength = "max_text_length"
@@ -315,9 +386,15 @@ public struct IrodoriTTSConfig: Codable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        minFrames = try c.decodeIfPresent(Int.self, forKey: .minFrames) ?? 25
+        maxPrefixFrames = try c.decodeIfPresent(Int.self, forKey: .maxPrefixFrames) ?? 1500
+        maxClipFrames = try c.decodeIfPresent(Int.self, forKey: .maxClipFrames) ?? 1500
+        maxStyleLength = try c.decodeIfPresent(Int.self, forKey: .maxStyleLength) ?? 256
+        maxVoiceLength = try c.decodeIfPresent(Int.self, forKey: .maxVoiceLength) ?? 256
+        // Older converted repos can use a string version such as "4.1".
+        modelVersion = try? c.decode(Int.self, forKey: .modelVersion)
         modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "irodori_tts"
         sampleRate = try c.decodeIfPresent(Int.self, forKey: .sampleRate) ?? 48_000
-        maxTextLength = try c.decodeIfPresent(Int.self, forKey: .maxTextLength) ?? 256
         maxCaptionLength = try c.decodeIfPresent(Int.self, forKey: .maxCaptionLength) ?? 512
         maxSpeakerLatentLength = try c.decodeIfPresent(Int.self, forKey: .maxSpeakerLatentLength) ?? 6_400
         refMaxSeconds = try c.decodeIfPresent(Float.self, forKey: .refMaxSeconds)
@@ -326,13 +403,62 @@ public struct IrodoriTTSConfig: Codable {
         modelPath = try c.decodeIfPresent(String.self, forKey: .modelPath)
         dit = try c.decodeIfPresent(IrodoriDiTConfig.self, forKey: .dit) ?? IrodoriDiTConfig()
         sampler = try c.decodeIfPresent(IrodoriSamplerConfig.self, forKey: .sampler) ?? IrodoriSamplerConfig()
+        let v5 = modelVersion == 5 || dit.prefixDim != nil
+        maxTextLength = try c.decodeIfPresent(Int.self, forKey: .maxTextLength) ?? (v5 ? 1024 : 256)
+        if v5 {
+            // Both raw and converted v5 checkpoints omit these v4 switches.
+            modelVersion = 5
+            dit.textEncoderType = "pretrained"
+            dit.pretrainedProjectorType = "residual_mlp"
+            dit.useCaptionCondition = true
+            dit.useSpeakerCondition = true
+            refMaxSeconds = refMaxSeconds ?? 120
+            sampler.sequenceLength = maxClipFrames
+            let sc = try? c.nestedContainer(keyedBy: IrodoriSamplerConfig.CodingKeys.self, forKey: .sampler)
+            if dit.useMeanflow, try sc?.decodeIfPresent(Int.self, forKey: .numSteps) == nil {
+                sampler.numSteps = 4
+            }
+            if try sc?.decodeIfPresent(Float.self, forKey: .maxSeconds) == nil {
+                sampler.maxSeconds = Float(maxClipFrames) * Float(audioDownsampleFactor) / Float(sampleRate)
+            }
+            try validateV5()
+        }
+    }
+
+    private func validateV5() throws {
+        guard sampleRate == 48_000, audioDownsampleFactor > 0, minFrames > 0, maxClipFrames >= minFrames,
+              maxSpeakerLatentLength > 0, maxPrefixFrames > 0,
+              max(maxClipFrames, maxPrefixFrames, maxSpeakerLatentLength) <= Int.max / audioDownsampleFactor else {
+            throw IrodoriTTSError.generation("Invalid Irodori v5 audio settings")
+        }
+        guard sampler.numSteps > 0, sampler.minSeconds > 0, sampler.maxSeconds >= sampler.minSeconds,
+              sampler.durationScale > 0, (sampler.speakerKvScale ?? 1) > 0, (sampler.speakerKvMaxLayers ?? 0) >= 0,
+              (0...1).contains(sampler.speakerKvMinT ?? 0.9), sampler.tailWindowSize > 0,
+              ["rf_velocity", "meanflow"].contains(dit.flowParameterization),
+              ["independent", "alternating"].contains(sampler.cfgGuidanceMode),
+              ["linear", "sway"].contains(sampler.tScheduleMode) else {
+            throw IrodoriTTSError.generation("Invalid Irodori v5 sampler settings")
+        }
+        func validHeads(_ width: Int, _ heads: Int) -> Bool {
+            width > 0 && heads > 0 && width % heads == 0 && (width / heads).isMultiple(of: 2)
+        }
+        guard let text = dit.textEncoderConfig, text.modelType == "modernbert",
+              validHeads(text.hiddenSize, text.numAttentionHeads), text.numHiddenLayers > 0,
+              validHeads(dit.modelDim, dit.numHeads), validHeads(dit.speakerDim, dit.speakerHeads),
+              let prefixDim = dit.prefixDim, validHeads(prefixDim, dit.prefixHeads),
+              maxVoiceLength > 0, maxStyleLength > 0, maxTextLength > 0, dit.textVocabSize > 0,
+              dit.prefixPatchSize > 0, dit.speakerPatchSize > 0, dit.latentDim > 0, dit.latentPatchSize == 1,
+              dit.prefixLayers >= 0, dit.numLayers > 0, dit.speakerLayers >= 0, dit.durationLayers >= 0,
+              dit.timestepEmbedDim > 0, dit.timestepEmbedDim.isMultiple(of: 2) else {
+            throw IrodoriTTSError.generation("Invalid Irodori v5 encoder or DiT configuration")
+        }
     }
 }
 
 /// Configuration of the pretrained ModernBERT text encoder embedded in v4
 /// checkpoints (`dit.text_encoder_config`, a HuggingFace `ModernBertConfig`).
 /// Mirrors `mlx_audio/tts/models/irodori_tts/modernbert.py` `ModernBertConfig`.
-public struct IrodoriModernBertConfig: Codable {
+public struct IrodoriModernBertConfig: Codable, Sendable {
     public var modelType: String = "modernbert"
     public var vocabSize: Int = 102_400
     public var hiddenSize: Int = 768
@@ -384,7 +510,7 @@ public struct IrodoriModernBertConfig: Codable {
         case eosTokenId = "eos_token_id"
     }
 
-    private struct RopeParameters: Codable {
+    private struct RopeParameters: Codable, Sendable {
         let ropeTheta: Float?
         enum CodingKeys: String, CodingKey { case ropeTheta = "rope_theta" }
     }

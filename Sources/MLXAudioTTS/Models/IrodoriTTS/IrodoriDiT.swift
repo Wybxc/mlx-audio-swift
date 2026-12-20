@@ -101,6 +101,10 @@ final class IrodoriJointAttention: Module {
     @ModuleInfo(key: "wv_text") var wvText: Linear
     @ModuleInfo(key: "wk_speaker") var wkSpeaker: Linear?
     @ModuleInfo(key: "wv_speaker") var wvSpeaker: Linear?
+    @ModuleInfo var wkStyle: Linear?
+    @ModuleInfo var wvStyle: Linear?
+    @ModuleInfo var wkLatent: Linear?
+    @ModuleInfo var wvLatent: Linear?
     @ModuleInfo(key: "wk_caption") var wkCaption: Linear?
     @ModuleInfo(key: "wv_caption") var wvCaption: Linear?
     @ModuleInfo(key: "gate") var gate: Linear
@@ -114,7 +118,8 @@ final class IrodoriJointAttention: Module {
         textCtxDim: Int,
         speakerCtxDim: Int?,
         normEps: Float,
-        captionCtxDim: Int?
+        captionCtxDim: Int?,
+        prefixDim: Int? = nil
     ) throws {
         precondition(dim % heads == 0, "dim must be divisible by heads")
         guard speakerCtxDim != nil || captionCtxDim != nil else {
@@ -135,6 +140,11 @@ final class IrodoriJointAttention: Module {
         self._wvText = ModuleInfo(wrappedValue: Linear(textCtxDim, dim, bias: false))
         self._wkSpeaker = ModuleInfo(wrappedValue: speakerCtxDim.map { Linear($0, dim, bias: false) })
         self._wvSpeaker = ModuleInfo(wrappedValue: speakerCtxDim.map { Linear($0, dim, bias: false) })
+        let styleDim = prefixDim == nil ? nil : captionCtxDim
+        self._wkStyle = ModuleInfo(wrappedValue: styleDim.map { Linear($0, dim, bias: false) })
+        self._wvStyle = ModuleInfo(wrappedValue: styleDim.map { Linear($0, dim, bias: false) })
+        self._wkLatent = ModuleInfo(wrappedValue: prefixDim.map { Linear($0, dim, bias: false) })
+        self._wvLatent = ModuleInfo(wrappedValue: prefixDim.map { Linear($0, dim, bias: false) })
         self._wkCaption = ModuleInfo(wrappedValue: captionCtxDim.map { Linear($0, dim, bias: false) })
         self._wvCaption = ModuleInfo(wrappedValue: captionCtxDim.map { Linear($0, dim, bias: false) })
         self._gate = ModuleInfo(wrappedValue: Linear(dim, dim, bias: false))
@@ -144,7 +154,7 @@ final class IrodoriJointAttention: Module {
     }
 
     /// Apply RoPE to the first half of attention heads only.
-    private func applyRotaryHalf(_ y: MLXArray, freqsCis: EchoTTSRotaryCache) -> MLXArray {
+    func applyRotaryHalf(_ y: MLXArray, freqsCis: EchoTTSRotaryCache) -> MLXArray {
         let half = y.shape[2] / 2
         let rotated = echoTtsApplyRotaryEmb(y[0..., 0..., 0..<half, 0...], freqsCis: freqsCis)
         return MLX.concatenated([rotated, y[0..., 0..., half..., 0...]], axis: 2)
@@ -424,7 +434,8 @@ final class IrodoriDiffusionBlock: Module {
         speakerCtxDim: Int?,
         adalnRank: Int,
         normEps: Float,
-        captionCtxDim: Int?
+        captionCtxDim: Int?,
+        prefixDim: Int? = nil
     ) throws {
         self._attention = ModuleInfo(wrappedValue: try IrodoriJointAttention(
             dim: dim,
@@ -432,7 +443,8 @@ final class IrodoriDiffusionBlock: Module {
             textCtxDim: textCtxDim,
             speakerCtxDim: speakerCtxDim,
             normEps: normEps,
-            captionCtxDim: captionCtxDim
+            captionCtxDim: captionCtxDim,
+            prefixDim: prefixDim
         ))
         self._mlp = ModuleInfo(wrappedValue: EchoMLP(modelSize: dim, intermediateSize: mlpHiddenDim))
         self._attentionAdaLN = ModuleInfo(wrappedValue: EchoLowRankAdaLN(modelSize: dim, rank: adalnRank, eps: normEps))
@@ -737,6 +749,12 @@ public final class IrodoriDiT: Module {
     /// Same split as `textEncoder`.
     @ModuleInfo(key: "caption_encoder") var captionEncoder: Module?
     @ModuleInfo(key: "caption_norm") var captionNorm: EchoRMSNorm?
+    @ModuleInfo var pretrainedCaptionBackbone: IrodoriPretrainedTextBackbone?
+    @ModuleInfo var styleEncoder: IrodoriPretrainedConditionProjector?
+    @ModuleInfo var styleNorm: EchoRMSNorm?
+    @ModuleInfo var prefixEncoder: IrodoriReferenceLatentEncoder?
+    @ModuleInfo var prefixNorm: EchoRMSNorm?
+    @ModuleInfo var v5Duration: IrodoriV5Duration?
     @ModuleInfo(key: "duration_predictor") var durationPredictor: IrodoriDurationPredictor?
     @ModuleInfo(key: "cond_module") var condModule: EchoSequential
     /// MeanFlow only: interval-length (delta_t = t - r) conditioning, added to cond_module's output.
@@ -835,7 +853,20 @@ public final class IrodoriDiT: Module {
             self._captionNorm = ModuleInfo(wrappedValue: nil)
         }
 
-        if cfg.useDurationPredictor {
+        if let width = cfg.prefixDim, let encoder = cfg.textEncoderConfig {
+            _pretrainedCaptionBackbone = ModuleInfo(wrappedValue: try IrodoriPretrainedTextBackbone(config: encoder))
+            _styleEncoder = ModuleInfo(wrappedValue: try IrodoriPretrainedConditionProjector(
+                backboneDim: encoder.hiddenSize, outputDim: cfg.captionDimResolved,
+                projectorType: cfg.pretrainedProjectorType, hiddenRatio: cfg.pretrainedProjectorHiddenRatio,
+                normEps: cfg.normEps))
+            _styleNorm = ModuleInfo(wrappedValue: EchoRMSNorm(dimensions: cfg.captionDimResolved, eps: cfg.normEps))
+            _prefixEncoder = ModuleInfo(wrappedValue: IrodoriReferenceLatentEncoder(
+                inDim: cfg.latentDim * cfg.prefixPatchSize, dim: width, heads: cfg.prefixHeads,
+                numLayers: cfg.prefixLayers, mlpRatio: cfg.prefixMlpRatio, normEps: cfg.normEps))
+            _prefixNorm = ModuleInfo(wrappedValue: EchoRMSNorm(dimensions: width, eps: cfg.normEps))
+            _v5Duration = ModuleInfo(wrappedValue: cfg.useDurationPredictor ? IrodoriV5Duration(cfg) : nil)
+        }
+        if cfg.useDurationPredictor && cfg.prefixDim == nil {
             self._durationPredictor = ModuleInfo(wrappedValue: try IrodoriDurationPredictor(
                 textDim: cfg.textDim,
                 auxDim: cfg.durationAuxDim,
@@ -877,7 +908,8 @@ public final class IrodoriDiT: Module {
                 speakerCtxDim: speakerCtxDim,
                 adalnRank: cfg.adalnRank,
                 normEps: cfg.normEps,
-                captionCtxDim: captionCtxDim
+                captionCtxDim: captionCtxDim,
+                prefixDim: cfg.prefixDim
             )
         })
         self._outNorm = ModuleInfo(wrappedValue: EchoRMSNorm(dimensions: cfg.modelDim, eps: cfg.normEps))

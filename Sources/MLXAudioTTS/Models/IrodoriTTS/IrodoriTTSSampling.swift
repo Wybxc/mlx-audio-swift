@@ -43,7 +43,7 @@ private func irodoriScaleKVCache(
 }
 
 /// Temporal score rescaling from https://arxiv.org/pdf/2510.01184.
-private func irodoriTemporalScoreRescale(
+func irodoriTemporalScoreRescale(
     vPred: MLXArray, xT: MLXArray, t: Float, rescaleK: Float, rescaleSigma: Float
 ) -> MLXArray {
     if t >= 1.0 { return vPred }
@@ -75,7 +75,7 @@ struct IrodoriSamplerParams {
 }
 
 /// Build the t-schedule (length numSteps+1) including optional Sway Sampling (v3).
-private func irodoriTSchedule(numSteps: Int, initScale: Float, mode: String, swayCoeff: Float) -> [Float] {
+func irodoriTSchedule(numSteps: Int, initScale: Float, mode: String, swayCoeff: Float) -> [Float] {
     if mode.trimmingCharacters(in: .whitespaces).lowercased() == "sway" {
         var out = [Float]()
         out.reserveCapacity(numSteps + 1)

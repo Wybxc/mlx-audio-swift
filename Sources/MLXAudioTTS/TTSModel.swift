@@ -66,7 +66,10 @@ public enum TTS {
         let modelType: String?
         let cachedNestedConfig = cache.cacheDirectory.appendingPathComponent(
             "mlx-audio/" + modelRepo.replacingOccurrences(of: "/", with: "_") + "/model/config.json")
-        if let data = try? Data(contentsOf: cachedNestedConfig), let nestedType = try nestedModelType(data) {
+        // Original Irodori v5 exports embed their config in model.safetensors.
+        if modelRepo.lowercased().contains("/irodori-tts-v5-") {
+            modelType = "irodori_tts"
+        } else if let data = try? Data(contentsOf: cachedNestedConfig), let nestedType = try nestedModelType(data) {
             modelType = nestedType
         } else {
             do {
@@ -239,7 +242,7 @@ public enum TTS {
                 source,
                 modelType: resolvedType,
                 pretrained: { try await IrodoriTTSModel.fromPretrained($0, cache: $1) },
-                local: { modelDir, _ in try await IrodoriTTSModel.fromModelDirectory(modelDir) }
+                local: { modelDir, _ in try await IrodoriTTSModel.fromModelDirectory(modelDir, cache: source.cache) }
             )
         case "kitten_tts", "kitten":
             let processor = textProcessor ?? MisakiTextProcessor(cache: source.cache)
@@ -457,7 +460,9 @@ public enum TTS {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
               isDirectory.boolValue,
-              (FileManager.default.fileExists(atPath: url.appendingPathComponent("config.json").path) || FileManager.default.fileExists(atPath: url.appendingPathComponent("model/config.json").path))
+              (FileManager.default.fileExists(atPath: url.appendingPathComponent("config.json").path)
+                || FileManager.default.fileExists(atPath: url.appendingPathComponent("model/config.json").path)
+                || IrodoriTTSConfig.isOriginalV5Checkpoint(at: url))
         else {
             return nil
         }
@@ -465,6 +470,7 @@ public enum TTS {
     }
 
     static func localModelType(_ modelDir: URL) throws -> String? {
+        if IrodoriTTSConfig.isOriginalV5Checkpoint(at: modelDir) { return "irodori_tts" }
         let nested = modelDir.appendingPathComponent("model/config.json")
         if FileManager.default.fileExists(atPath: nested.path),
            let type = try nestedModelType(Data(contentsOf: nested)) { return type }

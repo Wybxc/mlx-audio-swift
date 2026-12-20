@@ -76,7 +76,7 @@ private func expectClose(_ got: MLXArray, _ want: [Float], atol: Float = 1e-4) {
     #expect(maxDiff <= atol, "max |Δ| = \(maxDiff)")
 }
 
-private func tinyIrodoriWithCodec() throws -> IrodoriTTSModel {
+private func tinyIrodoriWithCodec(v5: Bool = false, meanFlow: Bool = false) throws -> IrodoriTTSModel {
     var config = IrodoriTTSConfig()
     config.dit = try tinyMeanFlowDiTConfig()
     config.maxTextLength = 8
@@ -84,6 +84,20 @@ private func tinyIrodoriWithCodec() throws -> IrodoriTTSModel {
     config.audioDownsampleFactor = 2
     config.sampler.numSteps = 2
     config.sampler.sequenceLength = 24
+    if v5 {
+        config.modelVersion = 5
+        config.dit.flowParameterization = meanFlow ? "meanflow" : "rf_velocity"
+        config.dit.prefixDim = 16
+        config.dit.prefixHeads = 2
+        config.dit.prefixLayers = 1
+        config.dit.durationHiddenDim = 16
+        config.dit.durationLayers = 1
+        config.dit.useDurationPredictor = true
+        config.sampler.minSeconds = 0.0001
+        config.sampler.trimTail = false
+        config.minFrames = 4
+        config.maxClipFrames = 24
+    }
     let model = try IrodoriTTSModel(config: config)
     let codec = DACVAE(config: .init(
         encoderDim: 4, encoderRates: [2], latentDim: 8,
@@ -389,5 +403,224 @@ struct IrodoriTTSV4Tests {
             let got = irodoriNormalizeTextUpstream(input).irodoriPythonStripped()
             #expect(Array(got.unicodeScalars) == Array(want.unicodeScalars), "\(input) -> \(got)")
         }
+    }
+}
+
+@Suite("Irodori-TTS v5", .serialized)
+struct IrodoriTTSV5Tests {
+    @Test func configAndEmbeddedMetadata() throws {
+        let dit = #"{"prefix_dim":768,"speaker_patch_size":4,"max_text_len":900}"#
+        let config = try IrodoriTTSConfig.fromV5Metadata([
+            "config_json": dit, "text_encoder_config_json": tinyModernBertJSON,
+        ])
+        #expect(config.modelVersion == 5)
+        #expect(config.maxTextLength == 900)
+        #expect(config.dit.usePretrainedTextEncoder)
+        #expect(config.dit.pretrainedProjectorType == "residual_mlp")
+        #expect(config.dit.useSpeakerConditionResolved && config.dit.useCaptionCondition)
+        #expect(config.sampler.maxSeconds == 60)
+        let converted = try irodoriTestDecode(IrodoriTTSConfig.self, """
+            {"model_version":5, "dit":{"prefix_dim":768, "text_encoder_config":\(tinyModernBertJSON)},
+             "sampler":{"max_seconds":null,"cfg_scale_tag":4.0}}
+            """)
+        #expect(converted.sampler.cfgScaleTag == 4)
+        #expect(converted.sampler.maxSeconds == 60)
+        #expect(converted.dit.speakerPatchSize == 4)
+        let mf = try IrodoriTTSConfig.fromV5Metadata([
+            "config_json": #"{"prefix_dim":768,"flow_parameterization":"meanflow"}"#,
+            "text_encoder_config_json": tinyModernBertJSON,
+        ])
+        #expect(mf.dit.useMeanflow && mf.sampler.numSteps == 4)
+    }
+
+    @Test func factoryChecksMetadataWithoutConfigJSON() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let tokenizer = root.appendingPathComponent("tokenizer")
+        try fm.createDirectory(at: tokenizer, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: tokenizer.appendingPathComponent("tokenizer.json"))
+        let file = root.appendingPathComponent("model.safetensors")
+        try Data(repeating: 0xff, count: 8).write(to: file)
+        #expect(TTS.localModelDirectory(root.path) == nil)
+        try MLX.save(arrays: ["layer.weight": MLXArray([0])], url: file)
+        #expect(TTS.localModelDirectory(root.path) == nil)
+        try MLX.save(
+            arrays: ["prefix_encoder.in_proj.weight": MLXArray([0])],
+            metadata: ["config_json": #"{"prefix_dim":768}"#, "text_encoder_config_json": tinyModernBertJSON],
+            url: file)
+        let directory = try #require(TTS.localModelDirectory(root.path))
+        #expect(try TTS.localModelType(directory) == "irodori_tts")
+        #expect(throws: (any Error).self) {
+            try IrodoriTTSConfig.fromV5Metadata([
+                "config_json": #"{"prefix_dim":768,"prefix_heads":0}"#,
+                "text_encoder_config_json": tinyModernBertJSON,
+            ])
+        }
+    }
+
+    @Test func tagLayoutAndPartialPatch() {
+        #expect(irodoriV5Normalize("「[Ａ...]<slow>ｷﾞ...</slow>」") == "[Ａ...]<slow>ギ…</slow>")
+        let layout = IrodoriDurationLayout(
+            ids: [1, 10, 2, 10, 3, 11, 4, 11, 5, 6, 7, 5],
+            codes: [0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 2, 5], base: 10, tags: ["<slow>", "</slow>"])
+        #expect(layout.units == [8..<11])
+        #expect(layout.sources[4] == [3])
+        #expect(layout.sources[6] == [1])
+        #expect(layout.silent == [false, true, false, true, false, true, false, true, true, true, true, false])
+        let patch = irodoriV5Patch(MLXArray(1...5).reshaped(1, 5, 1), size: 4)
+        #expect(patch.shape == [1, 2, 4])
+        expectClose(patch, [1, 2, 3, 4, 5, 0, 0, 0])
+    }
+
+    @Test func referenceLoudnessAndPadding() throws {
+        // audiotools AudioSignal.loudness() at 48 kHz, including a short clip.
+        for (hz, amplitude, samples, loudness, peak) in [
+            (440.0, 0.12, 36_555, -22.2370, 0.2460534),
+            (220.0, 0.08, 9_121, -30.4379, 0.421683),
+        ] {
+            let omega = 2 * Double.pi * hz / 48_000
+            let wave = (0..<samples).map { Float(amplitude * sin(omega * Double($0))) }
+            #expect(abs(irodoriV5Loudness(wave) - loudness) < 0.003)
+            let padded = try irodoriV5CodecInput(MLXArray(wave), hop: 1920, targetDB: -16, ensureMax: true)
+            #expect(abs(padded.max().item(Float.self) - Float(peak)) < 0.0003)
+            #expect(padded.dim(1).isMultiple(of: 1920))
+        }
+        #expect(irodoriV5Loudness([0, 0]) == -70)
+        let reflected = try irodoriV5CodecInput(MLXArray(1...5), hop: 4, targetDB: nil, ensureMax: false)
+        expectClose(reflected, [1, 2, 3, 4, 5, 4, 3, 2])
+        #expect(throws: (any Error).self) {
+            try irodoriV5CodecInput(MLXArray([Float.nan, 0]), hop: 2, targetDB: nil, ensureMax: true)
+        }
+    }
+
+    @Test func continuationTranscriptAndInputValidation() async throws {
+        let model = try tinyIrodoriWithCodec(v5: true)
+        let c = try model.v5Conditions(text: "あ", voice: nil, style: nil, ref: nil, prefixText: "あ")
+        #expect(c.durationIDs.asArray(Int32.self) == [1, 2])
+        #expect(c.durationText.dim(1) == 2)
+        #expect(c.text.dim(1) == 3)
+        let maxLength = try model.v5TargetLength(c, seconds: 10, continuing: true)
+        #expect(maxLength.frames == 20 && maxLength.samples == 40)
+        #expect(throws: (any Error).self) {
+            try model.v5Conditions(text: "あ", voice: nil, style: nil, ref: nil, prefixText: "あああああああ")
+        }
+        let ref = MLXArray.zeros([26]).materialized()
+        await #expect(throws: AudioGenerationError.self) {
+            try await model.generateV5(text: "あ", prefixAudio: ref)
+        }
+        await #expect(throws: AudioGenerationError.self) {
+            try await model.generateV5(text: "あ", prefixText: "あ")
+        }
+        await #expect(throws: AudioGenerationError.self) {
+            try await model.generateV5(text: "あ", voice: "あ", refAudio: ref)
+        }
+    }
+
+    @Test func meanFlowAndUncachedSampling() async throws {
+        let model = try tinyIrodoriWithCodec(v5: true, meanFlow: true)
+        let c = try model.v5Conditions(text: "あ", voice: nil, style: "あ", ref: nil)
+        var sampler = model.config.sampler
+        let cached = try model.sampleV5(c, frames: 8, seed: 42)
+        sampler.contextKvCache = false
+        let uncached = try model.sampleV5(c, frames: 8, seed: 42, sampler: sampler)
+        expectClose(uncached, cached.asArray(Float.self))
+        await #expect(throws: AudioGenerationError.self) {
+            try await model.generateV5(text: "あ", voice: "あ")
+        }
+    }
+
+    @Test func generationStreamAndContinuation() async throws {
+        let model = try tinyIrodoriWithCodec(v5: true)
+        let ref = (sin(MLXArray(0..<26).asType(.float32)) * 0.1).materialized()
+        let prepared = try model.prepareReferenceConditioning(refAudio: ref)
+        let params = model.defaultGenerationParameters
+        let raw = try await model.generate(
+            text: "あ", voice: nil, refAudio: ref, refText: nil, language: nil, generationParameters: params)
+        #expect(raw.size > 0)
+        #expect(raw.asArray(Float.self).allSatisfy { $0.isFinite })
+        var count = 0
+        for try await event in model.generateStream(
+            text: "あ", voice: nil, conditioning: prepared, generationParameters: params
+        ) {
+            if case .audio(let audio) = event {
+                count += 1
+                expectClose(audio, raw.asArray(Float.self))
+            }
+        }
+        #expect(count == 1)
+        #expect(model.lastTimings?.referenceEncode == 0)
+        let continued = try await model.generateV5(
+            text: "あ", style: "あ", conditioning: prepared, prefixAudio: ref, prefixText: "あ",
+            seed: 12, seconds: 0.0004)
+        #expect(continued.size == 19)
+        #expect(continued.asArray(Float.self).allSatisfy { $0.isFinite })
+    }
+
+    // Optional original FP32 checkpoint. Goldens from Aratako/Irodori-TTS,
+    // sample_euler_rf_cfg with identical initial noise and sampler settings.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["IRODORI_V5_DIR"] != nil))
+    func originalSmallMatchesPyTorch() async throws {
+        let directory = try #require(ProcessInfo.processInfo.environment["IRODORI_V5_DIR"])
+        let loaded = try await TTS.loadModel(modelRepo: directory)
+        let model = try #require(loaded as? IrodoriTTSModel)
+        let c = try model.v5Conditions(
+            text: "[calm, measured narration]こんにちは。今日はいい天気ですね。",
+            voice: "明るく、やさしい女性の声。", style: nil, ref: nil)
+        #expect(c.durationIDs.asArray(Int32.self) == [
+            1, 376, 4989, 381, 273, 271, 11077, 7643, 337, 379, 3570, 278, 1707, 89754, 875, 278,
+        ])
+        let duration = try #require(model.model.v5Duration)
+        let frames = duration.frames(ids: c.durationIDs, text: c.durationText, speaker: nil, voice: c.voice, style: nil)
+        #expect(abs(frames - 93.3225) < 0.02)
+        let noise = sin(MLXArray(0..<256).asType(.float32) * 0.37).reshaped(1, 8, 32)
+        var sampler = model.config.sampler
+        sampler.numSteps = 4
+        let latent = try model.sampleV5(c, frames: 8, seed: 0, initialNoise: noise, sampler: sampler)
+        expectClose(latent[0, 0, 0..<8], [-1.5678, -0.5054, -0.1140, -0.1141, 0.0483, 0.1181, -0.2212, -0.2455], atol: 0.002)
+        // Non-aligned speaker and history lengths exercise both partial patch
+        // encoders and the difference between patch and frame RoPE positions.
+        let ref = sin(MLXArray(0..<(13 * 32)).asType(.float32) * 0.1).reshaped(1, 13, 32)
+        var scoped = try model.v5Conditions(
+            text: "<slow>こんにちは</slow>", voice: nil, style: "穏やかに話す", ref: ref)
+        #expect(scoped.durationIDs.asArray(Int32.self) == [1, 102408, 3570, 102409])
+        let scopedFrames = duration.frames(
+            ids: scoped.durationIDs, text: scoped.durationText, speaker: scoped.speaker, voice: nil, style: scoped.style)
+        #expect(abs(scopedFrames - 36.2413) < 0.02)
+        try scoped.addPrefix(ref[0..., 0..<7], model: model.model)
+        let continuation = try model.sampleV5(scoped, frames: 8, seed: 0, initialNoise: noise, sampler: sampler)
+        expectClose(continuation[0, 0, 0..<8],
+                    [2.4129, 0.1515, 0.2189, 0.4969, 0.5557, 0.4440, 0.0142, 0.5678], atol: 0.002)
+
+        let full = try model.sampleV5(scoped, frames: 8, seed: 0, initialNoise: noise)
+        expectClose(full[0, 0, 0..<8],
+                    [2.0350, -0.6296, 0.2995, 0.5701, 0.6124, 0.5045, 0.1248, 0.5673], atol: 0.002)
+        sampler.cfgGuidanceMode = "alternating"
+        sampler.tScheduleMode = "sway"
+        sampler.swayCoeff = -0.4
+        sampler.speakerKvScale = 1.2
+        sampler.speakerKvMaxLayers = 2
+        sampler.speakerKvMinT = 0.65
+        let alternating = try model.sampleV5(scoped, frames: 8, seed: 0, initialNoise: noise, sampler: sampler)
+        expectClose(alternating[0, 0, 0..<8],
+                    [1.4021, 0.0367, -0.0683, 0.2658, 0.4159, 0.1911, 0.1408, -0.0408], atol: 0.002)
+
+        // Also exercise the public waveform API and the real 48 kHz codec.
+        let speech = try await model.generateV5(
+            text: "[calm, measured narration]こんにちは。今日はいい天気ですね。",
+            voice: "明るく、やさしい女性の声。", seed: 0)
+        #expect(model.sampleRate == 48_000)
+        #expect(speech.size == 93 * 1920)
+        let samples = speech.asArray(Float.self)
+        #expect(samples.allSatisfy { $0.isFinite })
+        #expect(samples.contains { abs($0) > 0.01 })
+        let reference = try model.prepareReferenceConditioning(refAudio: speech)
+        let next = try await model.generateV5(
+            text: "散歩に行きましょう。", style: "楽しそうに", conditioning: reference,
+            prefixAudio: speech, prefixText: "こんにちは。今日はいい天気ですね。", seed: 43)
+        let newSamples = next.asArray(Float.self)
+        #expect(newSamples.count > model.sampleRate / 2)
+        #expect(newSamples.allSatisfy { $0.isFinite })
+        #expect(newSamples.contains { abs($0) > 0.01 })
     }
 }

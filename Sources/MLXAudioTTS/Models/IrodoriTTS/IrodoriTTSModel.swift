@@ -17,9 +17,8 @@ public struct IrodoriTTSReferenceConditioning: Sendable {
 }
 
 /// Irodori-TTS — Japanese flow-matching TTS (Echo-TTS family). Rectified-Flow
-/// DiT over Semantic-DACVAE-Japanese-32dim latents (48 kHz), with v3 automatic
-/// duration prediction and VoiceDesign (caption) conditioning.
-/// Port of mlx_audio/tts/models/irodori_tts/irodori_tts.py (the `Model` class).
+/// DiT over Semantic-DACVAE-Japanese-32dim latents (48 kHz). v5 supports
+/// independent voice and style captions, tagged text and continuation.
 public final class IrodoriTTSModel: Module, @unchecked Sendable {
     public let config: IrodoriTTSConfig
     public let sampleRate: Int
@@ -36,7 +35,7 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
     /// Wall-clock phase timings of the most recent generation.
     public private(set) var lastTimings: IrodoriTTSTimings?
 
-    /// Default VoiceDesign caption used when no `voice` is supplied.
+    /// Default VoiceDesign caption for v3 and v4 when no `voice` is supplied.
     static let defaultCaption = "落ち着いた自然な声で、はっきりと読み上げてください。"
 
     init(config: IrodoriTTSConfig) throws {
@@ -57,6 +56,9 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
         // snake_case → camelCase, with the adaLN containers matching their property names.
         func normalizedComponent(_ component: String) -> String {
             switch component {
+            case "wk_voice": return "wkCaption"
+            case "wv_voice": return "wvCaption"
+            case "duration_predictor" where config.modelVersion == 5: return "v5Duration"
             case "attention_adaln": return "attentionAdaLN"
             case "mlp_adaln": return "mlpAdaLN"
             default:
@@ -155,19 +157,28 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
 
         var maxSteps = config.maxSpeakerLatentLength
         if let refMaxSeconds = config.refMaxSeconds, refMaxSeconds > 0 {
-            let steps = Int(refMaxSeconds * Float(config.sampleRate) / Float(config.audioDownsampleFactor))
-            maxSteps = min(maxSteps, max(1, steps))
+            let steps = refMaxSeconds * Float(config.sampleRate) / Float(config.audioDownsampleFactor)
+            if steps < Float(maxSteps) { maxSteps = max(1, Int(steps)) }
         }
         let maxSamples = maxSteps * config.audioDownsampleFactor
         let waveform = mono.shape[1] > maxSamples ? mono[0..., 0..<maxSamples] : mono
-        let completeFrames = waveform.shape[1] / config.audioDownsampleFactor
-        let patchSize = max(1, config.dit.speakerPatchSize)
-        guard completeFrames >= patchSize else {
-            throw AudioGenerationError.invalidInput("Reference audio is too short for one speaker patch")
+        let latent: MLXArray
+        let frames: Int
+        if config.modelVersion == 5 {
+            let input = try irodoriV5CodecInput(
+                waveform[0], hop: config.audioDownsampleFactor,
+                targetDB: config.sampler.refNormalizeDB, ensureMax: config.sampler.refEnsureMax)
+            latent = dacvae.encode(input).transposed(0, 2, 1)
+            frames = latent.dim(1)
+        } else {
+            let completeFrames = waveform.shape[1] / config.audioDownsampleFactor
+            let patchSize = max(1, config.dit.speakerPatchSize)
+            guard completeFrames >= patchSize else {
+                throw AudioGenerationError.invalidInput("Reference audio is too short for one speaker patch")
+            }
+            latent = dacvae.encode(waveform.expandedDimensions(axis: 2)).transposed(0, 2, 1)
+            frames = (min(completeFrames, latent.dim(1)) / patchSize) * patchSize
         }
-
-        let latent = dacvae.encode(waveform.expandedDimensions(axis: 2)).transposed(0, 2, 1)
-        let frames = (min(completeFrames, latent.shape[1]) / patchSize) * patchSize
         return IrodoriTTSReferenceConditioning(
             owner: referenceOwner, latent: latent[0..., 0..<frames].materialized(),
             mask: MLXArray.ones([1, frames], dtype: .bool).materialized())
@@ -228,9 +239,36 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
 
     // MARK: - Generate (latent → waveform)
 
+    /// Generate v5 speech with independent voice and delivery descriptions.
+    /// For continuation, provide the preceding mono audio at the model sample
+    /// rate and its transcript. Only the newly generated speech is returned.
+    public func generateV5(
+        text: String, voice: String? = nil, style: String? = nil,
+        refAudio: MaterializedArray? = nil, conditioning: IrodoriTTSReferenceConditioning? = nil,
+        prefixAudio: MaterializedArray? = nil, prefixText: String? = nil,
+        seed: Int = 0, seconds: Float? = nil
+    ) async throws -> MaterializedArray {
+        guard config.modelVersion == 5 else {
+            throw AudioGenerationError.invalidInput("generateV5 requires an Irodori v5 checkpoint")
+        }
+        guard refAudio == nil || conditioning == nil else {
+            throw AudioGenerationError.invalidInput("Supply one of refAudio or conditioning")
+        }
+        let hasPrefixText = !(prefixText ?? "").irodoriPythonStripped().isEmpty
+        guard (prefixAudio != nil) == hasPrefixText else {
+            throw AudioGenerationError.invalidInput("Continuation requires both prefixAudio and prefixText")
+        }
+        return try generateWaveform(
+            text: text, caption: voice, style: style, prefixAudio: prefixAudio, prefixText: prefixText,
+            refAudio: refAudio, conditioning: conditioning, rngSeed: seed, secondsOverride: seconds).materialized()
+    }
+
     private func generateWaveform(
         text: String,
         caption: String?,
+        style: String? = nil,
+        prefixAudio: MaterializedArray? = nil,
+        prefixText: String? = nil,
         refAudio: MaterializedArray? = nil,
         conditioning: IrodoriTTSReferenceConditioning? = nil,
         rngSeed: Int,
@@ -251,6 +289,50 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
             return now - clock
         }
 
+        if config.modelVersion == 5, (refAudio != nil || conditioning != nil),
+           !(caption ?? "").irodoriPythonStripped().isEmpty {
+            throw AudioGenerationError.invalidInput("Choose either a voice description or a speaker reference")
+        }
+        let reference: IrodoriTTSReferenceConditioning?
+        if let refAudio {
+            let start = CFAbsoluteTimeGetCurrent()
+            reference = try prepareReferenceConditioning(refAudio: refAudio)
+            timings.referenceEncode = CFAbsoluteTimeGetCurrent() - start
+        } else {
+            reference = conditioning
+        }
+        if config.modelVersion == 5 {
+            var conditions = try v5Conditions(
+                text: text, voice: caption, style: style, ref: reference?.latent, prefixText: prefixText)
+            eval([conditions.text, conditions.durationText, conditions.voice, conditions.style,
+                  conditions.speaker, conditions.plain].compactMap { $0 })
+            timings.encode = lap()
+            let length = try v5TargetLength(
+                conditions, seconds: secondsOverride, continuing: prefixAudio != nil)
+            timings.duration = lap()
+            var decodeContext: MLXArray?
+            if let audio = prefixAudio {
+                guard audio.ndim == 1 else {
+                    throw AudioGenerationError.invalidInput("Expected mono prefix audio")
+                }
+                let hop = config.audioDownsampleFactor
+                let maxSamples = config.maxPrefixFrames * hop
+                let recent = audio.size > maxSamples ? audio[(audio.size - maxSamples)...] : audio
+                let input = try irodoriV5CodecInput(recent, hop: hop, targetDB: -16, ensureMax: true)
+                let history = dacvae.encode(input).transposed(0, 2, 1)
+                let capacity = config.maxClipFrames - length.frames
+                try conditions.addPrefix(history[0..., max(0, history.dim(1) - capacity)...], model: model)
+                // One second of left context makes the decoder seam continuous.
+                decodeContext = history[0..., max(0, history.dim(1) - sampleRate / hop)...]
+                if let prefix = conditions.prefix { eval(prefix) }
+                timings.encode += lap()
+            }
+            let latent = try sampleV5(conditions, frames: length.frames, seed: rngSeed)
+            timings.sampler = lap()
+            return decode(latent, steps: length.frames, codec: dacvae, timings: timings,
+                          context: decodeContext, samples: length.samples)
+        }
+
         let (textIDs, textMask) = try prepareText(text)
 
         var captionIDs: MLXArray?
@@ -263,14 +345,6 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
             captionMask = c.mask
         }
 
-        let reference: IrodoriTTSReferenceConditioning?
-        if let refAudio {
-            let start = CFAbsoluteTimeGetCurrent()
-            reference = try prepareReferenceConditioning(refAudio: refAudio)
-            timings.referenceEncode = CFAbsoluteTimeGetCurrent() - start
-        } else {
-            reference = conditioning
-        }
         var refLatent: MLXArray? = reference?.latent
         var refMask: MLXArray? = reference?.mask
         // Zero speaker context when needed (matches Python defaults)
@@ -335,25 +409,32 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
                 encoded: encoded)
         }
         timings.sampler = lap()
+        return decode(latentOut, steps: latentSteps, codec: dacvae, timings: timings)
+    }
 
-        // Decode latent → waveform. (1, T, latentDim) → (1, latentDim, T)
-        let latentForDecode = latentOut.transposed(0, 2, 1)
+    private func decode(
+        _ latentOut: MLXArray, steps latentSteps: Int, codec dacvae: DACVAE, timings: IrodoriTTSTimings,
+        context: MLXArray? = nil, samples: Int? = nil
+    ) -> MLXArray {
+        var timings = timings
+        let start = CFAbsoluteTimeGetCurrent()
+        let input = context.map { concatenated([$0, latentOut], axis: 1) } ?? latentOut
+        let offset = (context?.dim(1) ?? 0) * config.audioDownsampleFactor
         // Chunked decode keeps ConvTranspose intermediates small on-device.
-        var audioOut = dacvae.decode(latentForDecode, chunkSize: 50)  // (1, L, 1)
-        audioOut = audioOut[0..., 0..., 0]  // (1, L)
-        eval(audioOut)
-
-        // Trim trailing silence, clamped to the predicted/manual duration.
-        let silenceT = irodoriFindSilencePoint(latentOut[0])
-        var trimSamples = silenceT * config.audioDownsampleFactor
-        let targetSamples = latentSteps * config.audioDownsampleFactor
-        trimSamples = min(trimSamples, targetSamples)
-        trimSamples = min(trimSamples, audioOut.shape[1])
-        if trimSamples > 0 { audioOut = audioOut[0..., 0..<trimSamples] }
-
+        let decoded = dacvae.decode(input.transposed(0, 2, 1), chunkSize: 50)
+        var audioOut = decoded[0..., offset..., 0]
+        var keep = min(samples ?? latentSteps * config.audioDownsampleFactor, audioOut.dim(1))
+        let s = config.sampler
+        if config.modelVersion != 5 || s.trimTail {
+            let silence = irodoriFindSilencePoint(
+                latentOut[0], windowSize: s.tailWindowSize,
+                stdThreshold: s.tailStdThreshold, meanThreshold: s.tailMeanThreshold)
+            if silence > 0 { keep = min(keep, silence * config.audioDownsampleFactor) }
+        }
+        audioOut = audioOut[0..., 0..<keep]
         let waveform = audioOut[0]
         eval(waveform)
-        timings.decode = lap()
+        timings.decode = CFAbsoluteTimeGetCurrent() - start
         timings.latentFrames = latentSteps
         lastTimings = timings
         return waveform
@@ -382,10 +463,6 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
         cache: HubCache = .default
     ) async throws -> IrodoriTTSModel {
         let configURL = modelDir.appendingPathComponent("config.json")
-        let configData = try Data(contentsOf: configURL)
-        let config = try JSONDecoder().decode(IrodoriTTSConfig.self, from: configData)
-        let model = try IrodoriTTSModel(config: config)
-
         // Load DiT weights (top-level safetensors only — exclude dacvae/)
         let files = try FileManager.default.contentsOfDirectory(at: modelDir, includingPropertiesForKeys: nil)
         let weightFiles = files
@@ -395,9 +472,19 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
             throw AudioGenerationError.modelNotInitialized("No model safetensors in \(modelDir.path)")
         }
         var weights = [String: MLXArray]()
+        var metadata = [String: String]()
         for file in weightFiles {
-            for (k, v) in try loadArrays(url: file) { weights[k] = v }
+            let (arrays, info) = try loadArraysAndMetadata(url: file)
+            weights.merge(arrays) { _, new in new }
+            metadata.merge(info) { _, new in new }
         }
+        let config: IrodoriTTSConfig
+        if FileManager.default.fileExists(atPath: configURL.path) {
+            config = try JSONDecoder().decode(IrodoriTTSConfig.self, from: Data(contentsOf: configURL))
+        } else {
+            config = try .fromV5Metadata(metadata)
+        }
+        let model = try IrodoriTTSModel(config: config)
         let sanitized = model.sanitize(weights: weights)
 
         // Quantize matching Linear layers before loading packed weights (8-bit checkpoints).
@@ -408,18 +495,40 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
         }
 
         try model.update(
-            parameters: ModuleParameters.unflattened(sanitized), verify: .noUnusedKeys)
+            parameters: ModuleParameters.unflattened(sanitized), verify: config.modelVersion == 5 ? .all : .noUnusedKeys)
         eval(model.parameters())
 
         // DACVAE codec from the local dacvae/ subdir (fp weights — not quantized).
         let dacvaeDir = modelDir.appendingPathComponent("dacvae")
         if FileManager.default.fileExists(atPath: dacvaeDir.appendingPathComponent("config.json").path) {
             model.dacvae = try DACVAE.fromModelDirectory(dacvaeDir)
+        } else if config.modelVersion == 5 {
+            // The original repo delegates to a PyTorch .pth codec. Fetch only
+            // its converted MLX equivalent, never another copy of the DiT.
+            let repo: Repo.ID = "mlx-community/Irodori-TTS-v5-Small-fp16"
+            let folder: URL
+            if let cached = cache.cachedFilePath(
+                repo: repo, kind: .model, revision: "main", filename: "dacvae/model.safetensors"),
+               FileManager.default.fileExists(atPath: cached.deletingLastPathComponent()
+                .appendingPathComponent("config.json").path) {
+                folder = cached.deletingLastPathComponent()
+            } else {
+                let snapshot = try await HubClient(cache: cache).downloadSnapshot(of: repo, matching: ["dacvae/*"])
+                folder = snapshot.appendingPathComponent("dacvae")
+            }
+            model.dacvae = try DACVAE.fromModelDirectory(folder)
         } else {
             model.dacvae = try await DACVAE.fromPretrained(config.dacvaeRepo, cache: cache)
         }
 
-        // Prefer a tokenizer bundled with the converted weights (v4 ships one) so
+        if config.modelVersion == 5, let codec = model.dacvae?.config {
+            guard codec.sampleRate == config.sampleRate, codec.hopLength == config.audioDownsampleFactor,
+                  codec.codebookDim == config.dit.latentDim else {
+                throw IrodoriTTSError.generation("DACVAE does not match the Irodori v5 checkpoint")
+            }
+        }
+
+        // Prefer the bundled tokenizer (v4 and v5 ship one) so
         // inference does not depend on the upstream repo staying available.
         let tokRepo = config.dit.textTokenizerRepo
         let bundledTokenizer = modelDir.appendingPathComponent("tokenizer")
@@ -543,10 +652,13 @@ extension IrodoriTTSModel: SpeechGenerationModel {
 // MARK: - Helpers
 
 /// Detect trailing silence in a generated latent (T, D). Mirrors `_find_silence_point`.
-func irodoriFindSilencePoint(_ latent: MLXArray, windowSize: Int = 20, stdThreshold: Float = 0.05) -> Int {
+func irodoriFindSilencePoint(
+    _ latent: MLXArray, windowSize: Int = 20, stdThreshold: Float = 0.05, meanThreshold: Float = 0.1
+) -> Int {
     let t = latent.shape[0]
     let d = latent.shape[1]
-    // Pull to host once; windows are small and T is bounded (~300).
+    guard windowSize > 0 else { return t }
+    // Pull to host once. Windows are small and the clip length is bounded.
     let flat = latent.asArray(Float.self)  // row-major (T, D)
     func windowStats(_ start: Int) -> (std: Float, mean: Float) {
         var sum: Float = 0, sumSq: Float = 0
@@ -565,7 +677,7 @@ func irodoriFindSilencePoint(_ latent: MLXArray, windowSize: Int = 20, stdThresh
     }
     for i in 0..<t {
         let (std, m) = windowStats(i)
-        if std < stdThreshold && abs(m) < 0.1 { return i }
+        if std < stdThreshold && abs(m) < meanThreshold { return i }
     }
     return t
 }
